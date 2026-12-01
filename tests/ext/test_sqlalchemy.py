@@ -1,9 +1,10 @@
 import warnings
+from base64 import b64encode
 from contextlib import closing
 from typing import Any
 
 import pytest
-from fastapi import Depends
+from fastapi import Depends, HTTPException, status
 from sqlalchemy import bindparam, func, select, text
 from sqlalchemy.exc import InvalidRequestError, SADeprecationWarning, StatementError
 from sqlalchemy.orm import scoped_session, selectinload, sessionmaker
@@ -275,6 +276,48 @@ def test_compound_select_cursor_order_by_column_attribute(sa_session, sa_user, e
                 break
 
     assert ids == sorted(entity.id + offset for offset in (0, 100000) for entity in entities)
+
+
+_INVALID_BOOKMARKS = pytest.mark.parametrize(
+    "bookmark",
+    [b"invalid", b">i:1~i:2", b">i:not-a-number"],
+    ids=["no-direction", "wrong-column-count", "bad-value"],
+)
+
+
+@_INVALID_BOOKMARKS
+def test_cursor_pagination_invalid_cursor(sa_session, sa_user, bookmark):
+    params = CursorParams(size=3, cursor=b64encode(bookmark).decode())
+
+    with (
+        closing(sa_session()) as session,
+        set_page(CursorPage[Any]),
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        paginate(session, select(sa_user).order_by(sa_user.id), params=params)
+
+    assert exc_info.value.status_code == status.HTTP_400_BAD_REQUEST
+    assert exc_info.value.detail == "Invalid cursor value"
+
+
+@_INVALID_BOOKMARKS
+@pytest.mark.asyncio(scope="session")
+async def test_cursor_pagination_invalid_cursor_async(database_url, sa_user, bookmark):
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+    async_url = database_url.replace("postgresql", "postgresql+asyncpg", 1).replace("sqlite", "sqlite+aiosqlite", 1)
+    engine = create_async_engine(async_url)
+    params = CursorParams(size=3, cursor=b64encode(bookmark).decode())
+
+    try:
+        with set_page(CursorPage[Any]), pytest.raises(HTTPException) as exc_info:
+            async with AsyncSession(engine) as session:
+                await apaginate(session, select(sa_user).order_by(sa_user.id), params=params)
+    finally:
+        await engine.dispose()
+
+    assert exc_info.value.status_code == status.HTTP_400_BAD_REQUEST
+    assert exc_info.value.detail == "Invalid cursor value"
 
 
 @async_sync_testsuite
